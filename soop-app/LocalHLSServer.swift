@@ -40,6 +40,11 @@ final class LocalHLSServer {
 
     var onReady: (() -> Void)?
 
+    /// (HTTP 상태, Content-Type, 본문)
+    typealias RelayResponse = (Int, String?, Data) -> Void
+    /// 있으면 요청(쿼리 포함 경로)을 세그먼트 저장소 대신 여기로 넘긴다(구독 전용 방송 중계 — SubscriberStreamRelay). start() 전에 넣는다.
+    var relay: ((String, @escaping RelayResponse) -> Void)?
+
     // MARK: - 라이프사이클
 
     func start() {
@@ -125,6 +130,13 @@ final class LocalHLSServer {
     }
 
     private func respond(conn: NWConnection, path rawPath: String) {
+        if let relay = relay {
+            relay(rawPath) { [weak self] status, type, body in
+                self?.send(conn: conn, body: body, contentType: type ?? "application/octet-stream",
+                           status: status == 200 ? "200 OK" : "\(status) Upstream Error")
+            }
+            return
+        }
         // 쿼리스트링 제거 + 경로 정규화(../ 차단)
         let path = (rawPath.split(separator: "?").first.map(String.init) ?? rawPath)
         guard !path.contains("..") else { conn.cancel(); return }

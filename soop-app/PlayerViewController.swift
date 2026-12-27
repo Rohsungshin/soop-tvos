@@ -112,8 +112,20 @@ final class PlayerViewController: UIViewController {
     // v6: 화질 선택 — 0 = 자동, 그 외 = 짧은 변 등급(360/540/720/1080). 방송이 바뀌어도 유지한다(음량과 같은 방식).
     // v8: 설정 탭과 같은 값을 보도록 저장소를 PlaybackSettings로 모았다(키는 `soop.player.quality` 그대로).
     private var qualityChoice: Int {
-        get { PlaybackSettings.quality }
-        set { PlaybackSettings.quality = newValue }
+        get { sessionQuality ?? PlaybackSettings.quality }
+        set {
+            guard newValue != qualityChoice else { return }   // 체크된 행을 다시 고른 것 — sessionQuality를 전역 저장값으로 굳히지 않는다
+            sessionQuality = nil
+            PlaybackSettings.quality = newValue
+        }
+    }
+    /// 설정이 '네이티브 원본'인데 구독 전용이라 네이티브로 못 트는 방송은 원본 등급으로 시작한다. 메뉴에서 고르면 그 값이 이긴다.
+    private lazy var sessionQuality: Int? = PlaybackSettings.mode == .native ? original?.bucket : nil
+    /// 구독자 타임머신 = 원본 화질 media playlist. 구독 전용 방송에만 있다.
+    private var original: (bucket: Int, url: URL)? {
+        guard let info = streamInfo, let url = info.originalURL,
+              let bucket = QualityLadder.bucket(forResolution: info.resolution) else { return nil }
+        return (bucket, url)
     }
     /// 화질 메뉴 행 — 재생 중 master에 실제로 있는 등급(높은 것부터). 등급이 2개 미만이면 비어 있고 메뉴는 '자동'만.
     private var qualityOptions: [Int] = []
@@ -443,22 +455,23 @@ final class PlayerViewController: UIViewController {
     /// renditions가 없으면(파싱 실패·단일 화질 방송) 메뉴가 '자동'뿐이라 할 일이 없다.
     private func pinCurrentChoice(userInitiated: Bool) {
         func refreshLabel() { if userInitiated { updateQualityLabel(show: true) } }
-        guard !renditions.isEmpty, let master = masterURL, avVC?.player?.currentItem != nil else {
+        guard !renditions.isEmpty, masterURL != nil, avVC?.player?.currentItem != nil else {
             refreshLabel(); return
         }
+        // 중계를 다시 여는 중이면 지금 바꿔도 실패한다. 고른 값은 복구가 끝날 때 반영된다(tryFallback).
+        guard !isReopeningRelay, let url = choiceURL, currentPlayURL != url else { refreshLabel(); return }
+        // 메뉴 핸들러 안에서 item을 바꾸다 포커스 갱신 중 크래시한 보고가 있어 다음 런루프로 미룬다(기존 규칙).
+        DispatchQueue.main.async { [weak self] in self?.swapPlayerURL(url, qualityReload: true) }
+    }
+
+    /// 지금 고른 화질의 재생 URL. '자동'이면 master, 그 밖에는 그 등급의 media playlist.
+    private var choiceURL: URL? {
         // '자동'은 저장값으로 판단한다. target(choice:options:)는 자동일 때 0이 아니라 '기대 등급'(= 가장 높은 행)을
         // 돌려주는 배지용 규약이라, 그것으로 자동을 판정하면 master 분기가 영영 선택되지 않아
         // '자동'을 골라도 단일 렌디션에 갇힌 채 ABR이 돌아오지 않는다.
-        let desired: URL?
-        if qualityChoice == 0 {
-            desired = master
-        } else {
-            let target = QualityLadder.target(choice: qualityChoice, options: qualityOptions)
-            desired = renditions.first(where: { $0.bucket == target })?.url
-        }
-        guard let url = desired, currentPlayURL != url else { refreshLabel(); return }
-        // 메뉴 핸들러 안에서 item을 바꾸다 포커스 갱신 중 크래시한 보고가 있어 다음 런루프로 미룬다(기존 규칙).
-        DispatchQueue.main.async { [weak self] in self?.swapPlayerURL(url, qualityReload: true) }
+        if qualityChoice == 0 { return masterURL }
+        let target = QualityLadder.target(choice: qualityChoice, options: qualityOptions)
+        return renditions.first(where: { $0.bucket == target })?.url
     }
 
     private func stepVolume(by delta: Float) {
@@ -602,13 +615,14 @@ final class PlayerViewController: UIViewController {
     /// 요청 호스트가 SOOP 도메인일 때만 싣는다. 예전 코드는 호스트와 무관하게 쿠키를 실어,
     /// SOOP이 아닌 호스트(루프백 등)로 가는 순간 로그인 세션이 샜다
     /// (docs/20261003-fixed-resolution-v1.md §1-6 D2). SOOP 재생 URL은 모두 *.sooplive 서브도메인이라 회귀가 없다.
-    private static func playbackHeaders(for url: URL) -> [String: String] {
+    /// 구독 전용 방송은 앱이 직접 요청할 때(loadRenditions) 저장소가 경로에 맞는 서명 쿠키만 싣도록 헤더를 만들지 않는다.
+    private func playbackHeaders(for url: URL) -> [String: String] {
         var headers: [String: String] = [
             "Referer": "https://play.sooplive.com/",
             "Origin": "https://play.sooplive.com",
             "User-Agent": "AppleCoreMedia/1.0.0 (Apple TV; U; CPU OS 17_4 like Mac OS X)"
         ]
-        if let host = url.host?.lowercased(),
+        if streamInfo?.subscriberStreamURL == nil, let host = url.host?.lowercased(),
            host == "sooplive.com" || host.hasSuffix(".sooplive.com")
              || host == "sooplive.co.kr" || host.hasSuffix(".sooplive.co.kr") {
             let soopCookies = (HTTPCookieStorage.shared.cookies ?? []).filter { $0.domain.contains("sooplive") }
@@ -665,13 +679,41 @@ final class PlayerViewController: UIViewController {
             startNativePlayback(info: info)
             return
         }
-        startCDNPlayback(info: info)
+        withSubscriberRelay { [weak self] in self?.startCDNPlayback(info: info) }
     }
 
-    /// 네이티브 경로 게이트 — 공개(grade<19)·비번방 아님·라이브 방송만.
+    /// 네이티브 경로 게이트 — 공개(grade<19)·비번방 아님·구독 전용 아님·라이브 방송만.
     private static func nativeGatePasses(_ info: StreamInfo) -> Bool {
-        guard info.isLive, info.grade < 19, !info.isPasswordRoom else { return false }
+        guard info.isLive, info.grade < 19, !info.isPasswordRoom, info.subscriberStreamURL == nil else { return false }
         return true
+    }
+
+    /// 구독 전용 방송일 때만 있다. AVPlayer는 이 중계를 거쳐 구독자 CDN에 닿는다.
+    private var subscriberRelay: SubscriberStreamRelay?
+    /// 끊긴 중계를 다시 여는 동안(tryFallback ~ 새 item 또는 오류 카드) true.
+    private var isReopeningRelay = false
+
+    /// 구독 전용 방송이면 중계를 새로 열고 서명을 받은 뒤 `body`를 실행한다. 그 밖의 방송은 바로 실행한다.
+    private func withSubscriberRelay(_ body: @escaping () -> Void) {
+        guard let info = streamInfo, let streamURL = info.subscriberStreamURL else {
+            body()
+            return
+        }
+        subscriberRelay?.stop()
+        let relay = SubscriberStreamRelay(bjId: info.bjId, broadNo: info.broadNo, streamURL: streamURL,
+                                          originalURL: info.originalURL)
+        subscriberRelay = relay
+        relay.start { [weak self, weak relay] ok in   // relay가 이 클로저를 들고 있어 강하게 잡으면 순환 참조다
+            DispatchQueue.main.async {
+                guard let self = self, let relay = relay, self.subscriberRelay === relay, !self.isBeingDismissed else { return }
+                guard ok else {
+                    self.showError(title: "구독 인증에 실패했습니다",
+                                   description: "이 채널을 구독 중인 계정으로 로그인했는지 확인하고 다시 시도하세요")
+                    return
+                }
+                body()
+            }
+        }
     }
 
     /// 네이티브 재생 — 원본 수신 → 루프백 HLS를 AVPlayer에 넘긴다. 실패하면 CDN 자동으로.
@@ -837,11 +879,12 @@ final class PlayerViewController: UIViewController {
     private func startCDNPlayback(info: StreamInfo) {
         // AVPlayer에 넘길 요청 헤더. 로그인 쿠키는 SOOP 도메인에만 싣는다(playbackHeaders, D2).
         // 전체 URL에는 aid 토큰이 들어 있어 호스트만 찍는다(토큰 노출 방지).
-        let headers = Self.playbackHeaders(for: info.viewURL)
+        let assetURL = subscriberRelay?.localURL(for: info.viewURL) ?? info.viewURL
+        let headers = playbackHeaders(for: assetURL)
         print("[Player] URL host: \(info.viewURL.host ?? "?") (cookies: \(headers["Cookie"] != nil ? "on" : "off"))")
 
         let options: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": headers]
-        let asset = AVURLAsset(url: info.viewURL, options: options)
+        let asset = AVURLAsset(url: assetURL, options: options)
         let item = AVPlayerItem(asset: asset)
         didRevealPlayer = false     // 새 플레이어 뷰는 alpha 0 + 프리롤 위 — 아직 아무것도 드러나지 않았다
         applyQualityCap(to: item)   // 자동일 때 1080p 초과(1440p·4K) variant를 배제한다. 고정 재생엔 영향 없음
@@ -972,8 +1015,9 @@ final class PlayerViewController: UIViewController {
     /// 방송당 한 번(startPlayback) 부른다. 목록이 바뀔 때만 메뉴를 재할당한다(포커스 초기화 방지).
     private func loadRenditions(from master: URL) {
         var req = URLRequest(url: master)
-        for (k, v) in Self.playbackHeaders(for: master) { req.setValue(v, forHTTPHeaderField: k) }
+        for (k, v) in playbackHeaders(for: master) { req.setValue(v, forHTTPHeaderField: k) }
         req.timeoutInterval = 10
+        let original = self.original
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard let data = data, let text = String(data: data, encoding: .utf8), (200..<300).contains(status) else {
@@ -986,7 +1030,7 @@ final class PlayerViewController: UIViewController {
             let base = (resp as? HTTPURLResponse)?.url ?? master
             let parsed = QualityLadder.renditions(fromPlaylist: text, baseURL: base)
             let sizes = parsed.map { $0.size }
-            let options = QualityLadder.options(from: sizes)
+            var options = QualityLadder.options(from: sizes)
             // 등급이 겹치면(예: 854x480과 960x540이 모두 540 등급) 실제 해상도가 높은 쪽을 쓴다.
             // master의 나열 순서는 대역폭 오름차순인 경우가 많아 '먼저 나온 것'은 오히려 낮은 쪽이다.
             var map: [Int: (side: CGFloat, url: URL)] = [:]
@@ -994,6 +1038,11 @@ final class PlayerViewController: UIViewController {
                 let b = QualityLadder.bucket(for: r.size)
                 let side = min(r.size.width, r.size.height)
                 if map[b] == nil || side > map[b]!.side { map[b] = (side, r.url) }
+            }
+            // 원본이 master의 어떤 등급보다 높을 때만 행으로 더한다.
+            if let original = original, original.bucket > (map.keys.max() ?? 0) {
+                map[original.bucket] = (.greatestFiniteMagnitude, original.url)
+                options = map.keys.sorted(by: >)
             }
             DispatchQueue.main.async {
                 guard let self = self, let avVC = self.avVC else { return }
@@ -1039,7 +1088,10 @@ final class PlayerViewController: UIViewController {
         }
         // 2순위: 다시 view_url 받아오기
         print("[Player] Re-fetching view_url for fallback")
-        SOOPAPIClient.shared.fetchViewURL(broadNo: info.broadNo, bjId: info.bjId) { [weak self] result in
+        let isSubscriberOnly = info.subscriberStreamURL != nil
+        isReopeningRelay = isSubscriberOnly
+        SOOPAPIClient.shared.fetchViewURL(broadNo: info.broadNo, bjId: info.bjId,
+                                          cdn: isSubscriberOnly ? SOOPAPIClient.subscriberCDN : SOOPAPIClient.publicCDN) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 switch result {
@@ -1050,7 +1102,14 @@ final class PlayerViewController: UIViewController {
                             url = composed
                         }
                     }
-                    self.swapPlayerURL(url)
+                    if isSubscriberOnly { self.streamInfo?.subscriberStreamURL = viewURL }
+                    self.withSubscriberRelay { [weak self] in
+                        guard let self = self else { return }
+                        // 구독 전용 방송은 고른 화질로 다시 잇는다. 원본만 멈춘 경우 되풀이되므로 마지막 시도는 master로 간다.
+                        let resumeURL = isSubscriberOnly && self.qualityChoice != 0 && self.retryCount < self.maxRetries
+                            ? self.choiceURL : nil
+                        self.swapPlayerURL(resumeURL ?? url)
+                    }
                 case .failure:
                     self.showError(
                         title: "재생할 수 없습니다",
@@ -1063,10 +1122,13 @@ final class PlayerViewController: UIViewController {
 
     /// - parameter qualityReload: 화질을 올리려고 같은 URL로 item만 새로 만드는 경우. 재생 중 교체라 프리롤 숨기기·페이드인·
     ///   상단 메타·음량 HUD·포커스 넘기기를 하지 않고, 일시정지 중이었으면 그대로 둔다. 실패하면 아직 폴백 전이면 폴백, 아니면 에러 카드.
-    private func swapPlayerURL(_ url: URL, qualityReload: Bool = false) {
+    /// - parameter wasPaused: 고정 교체 실패를 되돌릴 때만 넘긴다. 실패한 item은 player를 .paused로 만들어 사용자의 일시정지와 구분되지 않는다.
+    private func swapPlayerURL(_ url: URL, qualityReload: Bool = false, wasPaused: Bool? = nil) {
+        isReopeningRelay = false
         // 로그인 쿠키는 SOOP 도메인에만 싣는다(playbackHeaders, D2).
-        let headers = Self.playbackHeaders(for: url)
-        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        let assetURL = subscriberRelay?.localURL(for: url) ?? url
+        let headers = playbackHeaders(for: assetURL)
+        let asset = AVURLAsset(url: assetURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
         applyQualityCap(to: item)
 
@@ -1081,7 +1143,7 @@ final class PlayerViewController: UIViewController {
         // 사용자가 일시정지해 둔 상태를 화질 교체가 깨지 않게 하는 장치다. 아직 드러나기 전(프리롤 중)에는
         // 재생을 시작한 적이 없어 항상 .paused라, didRevealPlayer를 함께 보지 않으면 교체된 item이 영영 재생되지 않는다.
         let previousURL = currentPlayURL   // 고정 교체가 실패하면 여기로 되돌린다
-        let keepPaused = qualityReload && didRevealPlayer && avVC.player?.timeControlStatus == .paused
+        let keepPaused = wasPaused ?? (qualityReload && didRevealPlayer && avVC.player?.timeControlStatus == .paused)
         avVC.player?.replaceCurrentItem(with: item)
         currentPlayURL = url
         if !keepPaused { avVC.player?.play() }
@@ -1111,6 +1173,8 @@ final class PlayerViewController: UIViewController {
                 switch it.status {
                 case .readyToPlay:
                     self.isRevertingPin = false
+                    // 구독 전용 방송은 앱이 절전될 때마다 중계가 끊길 수 있어, 복구에 성공하면 폴백 기회를 되돌린다(총횟수는 maxRetries가 막는다).
+                    if self.streamInfo?.subscriberStreamURL != nil { self.didFallback = false }
                     if !self.didRevealPlayer {
                         // 프리롤 중에 교체된 경우(화질 고정 또는 조기 폴백) — 이 item이 화면을 연다
                         self.revealPlayer(item: it)
@@ -1124,7 +1188,12 @@ final class PlayerViewController: UIViewController {
                     if qualityReload, !self.isRevertingPin, let back = previousURL, back != url {
                         print("[Player] quality pin failed → reverting to previous URL")
                         self.isRevertingPin = true
-                        self.swapPlayerURL(back, qualityReload: true)
+                        self.swapPlayerURL(back, qualityReload: true, wasPaused: keepPaused)
+                        return
+                    }
+                    // 고른 화질(원본 등)로 잇지 못하면 master로 내려간다.
+                    if !qualityReload, self.streamInfo?.subscriberStreamURL != nil, let master = self.masterURL, url != master {
+                        self.swapPlayerURL(master)
                         return
                     }
                     // primary를 같은 URL로 바꾼 것뿐이면 primary 실패와 같이 한 번 폴백한다(기존 자동 복구 유지)
@@ -1147,6 +1216,7 @@ final class PlayerViewController: UIViewController {
     // MARK: - 에러 카드
 
     private func showError(title: String, description: String) {
+        isReopeningRelay = false
         errorContainer?.removeFromSuperview()
 
         let container = UIView()
@@ -1256,7 +1326,7 @@ final class PlayerViewController: UIViewController {
 
     /// v3.2: 현재 AVPlayer/AVPlayerViewController/observer를 모두 정리
     private func tearDownAVPlayer() {
-        pendingMuted = avVC?.player?.isMuted ?? false
+        pendingMuted = avVC?.player?.isMuted ?? pendingMuted   // 중계 인증이 실패하면 player 없이 다시 온다
         observer?.invalidate()
         observer = nil
         presentationObserver?.invalidate()
@@ -1317,6 +1387,7 @@ final class PlayerViewController: UIViewController {
     }
 
     deinit {
+        subscriberRelay?.stop()
         nativeController?.stop()
         observer?.invalidate()
         presentationObserver?.invalidate()
@@ -1414,6 +1485,11 @@ enum QualityLadder {
         }
     }
 
+    /// "2560x1440" 형식(CHANNEL.RESOLUTION)의 등급. 해석하지 못하면 nil.
+    static func bucket(forResolution text: String) -> Int? {
+        resolution(inStreamInf: "RESOLUTION=\(text)").map(bucket(for:))
+    }
+
     static func label(_ bucket: Int) -> String { bucket == 2160 ? "4K" : "\(bucket)p" }
 
     /// 메뉴 행: master에 실제로 있는 1080p 이하 등급, 높은 것부터(중복 제거).
@@ -1425,8 +1501,10 @@ enum QualityLadder {
 
     /// 체크할 행: 고른 화질이 이 방송에 없으면 그 이하 중 가장 높은 것, 그것도 없으면 가장 낮은 것
     /// (= AVPlayer가 cap(for: choice)에서 실제로 고르는 것). 행이 없으면 '자동'. 저장값은 바꾸지 않는다.
+    /// 1080p(설정의 최고 등급) 이상은 '가장 높은 화질'이라는 뜻이라, 원본 행(1440p 등)이 있으면 그것을 고른다.
     static func effective(choice: Int, options: [Int]) -> Int {
-        guard choice != 0, let lowest = options.last else { return 0 }
+        guard choice != 0, let highest = options.first, let lowest = options.last else { return 0 }
+        if choice >= 1080 { return highest }
         return options.first { $0 <= choice } ?? lowest
     }
 

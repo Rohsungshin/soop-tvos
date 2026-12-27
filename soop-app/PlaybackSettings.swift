@@ -77,8 +77,11 @@ enum PlaybackSettings {
         }
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: modeKey)
-            if UserDefaults.standard.object(forKey: qualityKey) == nil {
-                quality = (newValue == .auto) ? 0 : fixedQuality
+            // 플레이어는 quality를 보고 고정한다. 모드만 바꾸고 예전 등급을 남겨 두면 '자동'인데도 그 등급으로 고정된다.
+            switch newValue {
+            case .auto:   quality = 0
+            case .fixed:  if quality == 0 { quality = fixedQuality }
+            case .native: if UserDefaults.standard.object(forKey: qualityKey) == nil { quality = fixedQuality }
             }
         }
     }

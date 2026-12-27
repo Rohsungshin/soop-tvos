@@ -17,6 +17,7 @@
 		43FE9129D21171274ACDA381 /* LoginServerClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 850A062584189EDBD990120D /* LoginServerClient.swift */; };
 		4EA5F480C09487792A2AB405 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8941AC06A65AC53305B588E7 /* Assets.xcassets */; };
 		66841800A64E87FE763B368F /* ExploreViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DF3C5A4ECA2E26683B4B67D /* ExploreViewController.swift */; };
+		69AFD8B6113B3159DA521792 /* SubscriberStreamRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BEAC451EE37C73094F50289 /* SubscriberStreamRelay.swift */; };
 		8001A7E733CFC611564364D5 /* SOOPAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F5960EEB8C7C5551269DEEA /* SOOPAPIClient.swift */; };
 		806EF8F5D9150EA72F120886 /* MyViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F244F8ED3D77ECF9075D0DF /* MyViewController.swift */; };
 		932305DF1865B806EEC790BE /* SOOPNativePlayerController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1BEF22336299414C733E9FD /* SOOPNativePlayerController.swift */; };
@@ -40,6 +41,7 @@
 		40A2871807FD3EB1B0343ACF /* LocalHLSServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalHLSServer.swift; sourceTree = "<group>"; };
 		5D952DA431EA5FEF91B356C2 /* soop-app.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = "soop-app.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		5DF3C5A4ECA2E26683B4B67D /* ExploreViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExploreViewController.swift; sourceTree = "<group>"; };
+		6BEAC451EE37C73094F50289 /* SubscriberStreamRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriberStreamRelay.swift; sourceTree = "<group>"; };
 		765105FC8D0C4CFD2D6CD803 /* TSMuxer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TSMuxer.swift; sourceTree = "<group>"; };
 		7F244F8ED3D77ECF9075D0DF /* MyViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyViewController.swift; sourceTree = "<group>"; };
 		850A062584189EDBD990120D /* LoginServerClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginServerClient.swift; sourceTree = "<group>"; };
@@ -91,6 +93,7 @@
 				1F5960EEB8C7C5551269DEEA /* SOOPAPIClient.swift */,
 				F1BEF22336299414C733E9FD /* SOOPNativePlayerController.swift */,
 				191C9F0BA9401AFFFFB90F01 /* SOOPNativeReceiver.swift */,
+				6BEAC451EE37C73094F50289 /* SubscriberStreamRelay.swift */,
 				765105FC8D0C4CFD2D6CD803 /* TSMuxer.swift */,
 			);
 			path = "soop-app";
@@ -217,6 +220,7 @@
 				C7B683ABADAEEBB48663010F /* SearchViewController.swift in Sources */,
 				9D8F6F29F1535307C621139C /* ServerLoginViewController.swift in Sources */,
 				0555E4BBB42625CE26D0E6EE /* SettingsViewController.swift in Sources */,
+				69AFD8B6113B3159DA521792 /* SubscriberStreamRelay.swift in Sources */,
 				3E35E3D0E06842958F61C342 /* TSMuxer.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
