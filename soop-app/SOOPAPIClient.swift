@@ -60,6 +60,11 @@ struct StreamInfo {
     let grade: Int
     /// 비밀번호 방송 여부. 네이티브 경로 게이트용.
     let isPasswordRoom: Bool
+    /// 구독 전용 방송(P_MIN_TIER > 0)의 view_url. 구독자 CDN은 이 URL로 받은 서명 쿠키가 있어야 열린다
+    /// (`signSubscriberStream`). 일반 방송은 nil.
+    var subscriberStreamURL: URL? = nil
+    /// 구독 전용 방송의 구독자 타임머신(TS_TYPE=2) media playlist. 원본 화질(`resolution`)이며 별도 서명이 필요하다. 없으면 nil.
+    var originalURL: URL? = nil
 }
 
 enum SOOPAPIError: Error {
@@ -76,6 +81,8 @@ enum SOOPAPIError: Error {
     case passwordRequired
     /// 비밀번호를 입력했으나 서버가 AID를 발급하지 않음(비번 불일치).
     case passwordIncorrect
+    /// SOOP `RESULT=-14` — 구독 전용 방송인데 로그인한 계정의 구독 등급이 모자란다. minTier 1 = 모든 구독, 2 = 구독 플러스.
+    case subscriptionRequired(minTier: Int)
 }
 
 extension Notification.Name {
@@ -800,7 +807,7 @@ final class SOOPAPIClient {
         }
     }
 
-    /// - parameter reloginAttempted: -6/-8로 세션을 갱신해 다시 보낸 호출이면 true(재시도 1회, 또 막히면 `.adultVerificationRequired`).
+    /// - parameter reloginAttempted: -6/-8/-14로 세션을 갱신해 다시 보낸 호출이면 true(재시도 1회, 또 막히면 `.adultVerificationRequired`).
     private func _fetchStreamInfo(bjId: String, broadNo: String, password: String?,
                                  reloginAttempted: Bool = false,
                                  completion: @escaping (Result<StreamInfo, SOOPAPIError>) -> Void) {
@@ -842,14 +849,17 @@ final class SOOPAPIClient {
             let bstatus = channel["BSTATUS"] as? String ?? ""
             // -6(19+)/-8(19+ 비번방)은 세션 없음·만료에서 나온다. 로그인해 한 번만 다시 보내고, 그래도 막히면 계정 문제로 본다.
             let adultGate = (result == -6 || result == -8)
-            if adultGate, !reloginAttempted {
+            // -14(구독 전용)도 세션이 없거나 만료되면 구독 중인 계정에 똑같이 나온다. 한 번 갱신해 본 뒤 판단한다.
+            let minTier = (channel["P_MIN_TIER"] as? Int) ?? Int(channel["P_MIN_TIER"] as? String ?? "0") ?? 0
+            let subscriptionGate = (result == -14)
+            if adultGate || subscriptionGate, !reloginAttempted {
                 print("[SOOPAPI] _fetchStreamInfo: RESULT=\(result) → refresh session and retry once")
                 self.login { ok, err in
                     // 로그인 실패면 재요청해도 같다. 거부면 설정 문제, 아니면(네트워크 등) 일시적이다.
                     guard ok else {
                         let rejected = self.credentialsUnusableLocked
                         print("[SOOPAPI] re-login failed (\(err ?? "-")) → \(rejected ? "loginRequired" : "transient")")
-                        completion(.failure(rejected ? .loginRequired
+                        completion(.failure(rejected ? (subscriptionGate ? .subscriptionRequired(minTier: minTier) : .loginRequired)
                                                      : .streamUnavailable("로그인 서버에 연결하지 못했습니다. 다시 시도하세요")))
                         return
                     }
@@ -862,6 +872,11 @@ final class SOOPAPIClient {
             if adultGate {
                 print("[SOOPAPI] _fetchStreamInfo: RESULT=\(result) again after re-login → adultVerificationRequired")
                 completion(.failure(.adultVerificationRequired))
+                return
+            }
+            if subscriptionGate {
+                print("[SOOPAPI] _fetchStreamInfo: RESULT=-14 P_MIN_TIER=\(minTier) → subscriptionRequired")
+                completion(.failure(.subscriptionRequired(minTier: minTier)))
                 return
             }
             if result != 1 || bstatus != "BROADING" {
@@ -884,7 +899,13 @@ final class SOOPAPIClient {
             let resolution = channel["RESOLUTION"] as? String ?? ""
             let grade = (channel["GRADE"] as? Int) ?? Int(channel["GRADE"] as? String ?? "0") ?? 0
             let initialAid = (channel["AID"] as? String) ?? (channel["hls_authentication_key"] as? String)
-            let tsURLString = channel["TS"] as? String ?? ""
+            // 구독 전용 방송은 구독자 CDN의 view_url로 재생한다. TS(타임머신)는 서명을 받아야 열리므로 primary로 쓰지 않고
+            // 원본 화질 선택지(originalURL)로만 넘긴다.
+            let isSubscriberOnly = minTier > 0
+            let rawTS = channel["TS"] as? String ?? ""
+            let tsURLString = isSubscriberOnly ? "" : rawTS
+            let tsType = (channel["TS_TYPE"] as? Int) ?? Int(channel["TS_TYPE"] as? String ?? "0") ?? 0
+            let originalURL = (isSubscriberOnly && tsType == 2) ? URL(string: rawTS) : nil
             let actualBNO = (channel["BNO"] as? String) ?? broadNo
 
             // 1080p 우회 시도: TS URL을 viewURL로 먼저 시도, view_url+aid는 fallback
@@ -895,7 +916,8 @@ final class SOOPAPIClient {
             self.fetchAID(bjId: bjId, broadNo: actualBNO, password: password) { aidResult in
                 let aid = (try? aidResult.get()) ?? initialAid
                 if let aid = aid, !aid.isEmpty {
-                    self.fetchViewURL(broadNo: actualBNO, bjId: bjId) { vResult in
+                    self.fetchViewURL(broadNo: actualBNO, bjId: bjId,
+                                      cdn: isSubscriberOnly ? Self.subscriberCDN : Self.publicCDN) { vResult in
                         switch vResult {
                         case .success(let vurl):
                             let composed = URL(string: vurl.absoluteString + "?aid=" + aid) ?? vurl
@@ -918,7 +940,9 @@ final class SOOPAPIClient {
                                 viewURL: primary,
                                 timeShiftURL: fallback,
                                 aid: aid, resolution: resolution, isLive: true,
-                                grade: grade, isPasswordRoom: isPasswordRoom
+                                grade: grade, isPasswordRoom: isPasswordRoom,
+                                subscriberStreamURL: isSubscriberOnly ? vurl : nil,
+                                originalURL: originalURL
                             )
                             completion(.success(info))
                         case .failure:
@@ -999,7 +1023,11 @@ final class SOOPAPIClient {
 
     // MARK: - view_url + AID (TS가 안 될 때 시도)
 
-    func fetchViewURL(broadNo: String, bjId: String, cdn: String = "lg_cdn_pc_web",
+    static let publicCDN = "lg_cdn_pc_web"
+    /// 구독 전용 방송용. 일반 CDN은 구독 전용 방송에 400(Invalid Sub Request)을 준다.
+    static let subscriberCDN = "lg_cdn_pc_web_subscribe"
+
+    func fetchViewURL(broadNo: String, bjId: String, cdn: String = publicCDN,
                      quality: String = "master",
                      completion: @escaping (Result<URL, SOOPAPIError>) -> Void) {
         let urlStr = "https://livestream-manager.sooplive.com/broad_stream_assign.html?return_type=\(cdn)&use_cors=true&cors_origin_url=play.sooplive.com&broad_key=\(broadNo)-common-\(quality)-hls&player_mode=embed&time=\(Int.random(in: 1...100000))"
@@ -1026,6 +1054,38 @@ final class SOOPAPIClient {
                 return
             }
             completion(.success(url))
+        }.resume()
+    }
+
+    // MARK: - 구독 전용 방송 서명 (private_auth.php)
+
+    /// 구독 전용 방송의 CDN 서명 쿠키(CloudFront-*)를 받는다. SOOP 웹 플레이어와 같은 요청이며, 로그인 계정이
+    /// 구독 중일 때만 발급된다. 쿠키는 응답의 Set-Cookie로 HTTPCookieStorage.shared에 저장된다.
+    /// 유효 시간이 90초라 재생하는 동안 계속 다시 받아야 한다(SubscriberStreamRelay).
+    /// - parameter type: `subs_live`(view_url) 또는 `sub_timeshift`(타임머신).
+    func signSubscriberStream(type: String, bjId: String, broadNo: String, streamURL: URL, completion: @escaping (Bool) -> Void) {
+        guard let url = URL(string: "https://live.sooplive.com/api/private_auth.php") else {
+            completion(false)
+            return
+        }
+        Self.mirrorAuthCookiesToStreamingDomain()
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("https://play.sooplive.com", forHTTPHeaderField: "Origin")
+        req.setValue("https://play.sooplive.com/\(bjId)/\(broadNo)", forHTTPHeaderField: "Referer")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.httpBody = "type=\(type)&strm_id=\(bjId)&broad_no=\(broadNo)&url=\(Self.formEncode(streamURL.absoluteString))"
+            .data(using: .utf8)
+
+        session.dataTask(with: req) { data, _, error in
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: Self.sanitizeJSONBytes($0)) as? [String: Any] }
+            let result = json?["result"] as? Int
+            if result != 1 {
+                let code = (json?["data"] as? [String: Any])?["code"] as? Int
+                print("[SOOPAPI] signSubscriberStream(\(type)) failed: result=\(result ?? 0) code=\(code ?? 0) err=\((error as NSError?)?.code ?? 0)")
+            }
+            completion(result == 1)
         }.resume()
     }
 
